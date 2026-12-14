@@ -111,6 +111,21 @@ class PanelWireSmoke(unittest.TestCase):
         self.assertTrue(connect["hasKey"])
         self.assertEqual(connect["nodes"][0]["nodeId"], 42)
 
+    def test_bootstrap_preserves_legacy_wire_contract(self):
+        self.assertEqual(self.request("/api/bootstrap")[0], 401)
+        token = self.login()
+        status, raw = self.request("/api/bootstrap", token=token)
+        self.assertEqual(status, 200)
+        self.assertNotIn("synthetic-test-only", raw)
+        snapshot = json.loads(raw)
+        self.assertEqual(snapshot["state"]["nodes"][0]["nodeId"], 42)
+        self.assertEqual(snapshot["connect"]["nodes"][0]["nodeId"], 42)
+        self.assertIn("protocols", snapshot["meta"])
+        self.assertIsNone(snapshot["state"]["ipv6"])
+        status, raw = self.request("/api/ipv6", token=token)
+        self.assertEqual(status, 200)
+        self.assertIs(json.loads(raw)["enabled"], False)
+
     def test_backup_list_is_empty_on_fresh_panel(self):
         status, raw = self.request("/api/backups", token=self.login())
         self.assertEqual(status, 200)
