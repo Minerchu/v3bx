@@ -2086,6 +2086,7 @@ function setupDialogs() {
     const top = masks.filter(m => m.classList.contains('on')).pop();
     if (top === current) return;
     const old = current;
+    const opener = document.activeElement;
     current = top;
     for (const m of masks) m.inert = m !== top;
     $('#app').inert = !!top || workspace.busy;
@@ -2101,7 +2102,8 @@ function setupDialogs() {
       if (!top && !workspace.busy) $('#btnAdd').focus();
     }
     if (top) {
-      previous.set(top,document.activeElement);
+      // Returning from a nested result must not overwrite the parent dialog's original opener.
+      if (!previous.has(top)) previous.set(top, opener);
       top.querySelector('.modal-body').scrollTop = 0;
       top.querySelector('h3').focus();
     }

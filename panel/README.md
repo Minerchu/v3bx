@@ -329,3 +329,5 @@ python3 panel/tests/check_inline_js.py  # 需要 Node.js
 ```
 
 回归测试使用临时文件、模拟系统命令和本机回环 HTTP，不安装面板、不启动节点，也不联系真实 CA。修改后应在非生产服务器验证证书实际加载、续期和服务健康，再考虑升级现有机器。
+
+如开发环境已有 Playwright 和 Chromium，可选运行 `node panel/tests/browser_smoke.cjs`。所有 HTTP 接口由浏览器测试拦截并填入模拟数据；可用 `V3BX_SCREENSHOTS` 指定预览输出目录，用 `V3BX_CHROME` 指定已有的 Chromium 可执行文件。
