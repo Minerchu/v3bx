@@ -20,7 +20,7 @@ SERVICE="v2bx-panel"
 info "检查运行环境"
 command -v python3 >/dev/null 2>&1 || die "缺少 python3"
 PYV=$(python3 -c 'import sys;print("%d.%d"%sys.version_info[:2])')
-python3 -c 'import sys;sys.exit(0 if sys.version_info>=(3,7) else 1)' || die "需要 Python 3.7+，当前 $PYV"
+python3 -c 'import sys;sys.exit(0 if sys.version_info>=(3,8) else 1)' || die "需要 Python 3.8+，当前 $PYV"
 ok "Python $PYV（零第三方依赖）"
 
 [[ -f "$SRC_DIR/panel.py" ]] || die "找不到 panel.py，请在解压后的目录里运行"
