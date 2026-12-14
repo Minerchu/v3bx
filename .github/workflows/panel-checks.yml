@@ -1,0 +1,34 @@
+name: Panel checks
+on:
+  pull_request:
+    paths:
+      - 'panel/**'
+      - '.github/workflows/panel-checks.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'panel/**'
+      - '.github/workflows/panel-checks.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  isolated-panel:
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Check browser panel syntax
+        run: python3 panel/tests/check_inline_js.py
+      - name: Run isolated panel tests
+        env:
+          PYTHONDONTWRITEBYTECODE: 1
+        run: python3 -m unittest discover -s panel/tests -v
