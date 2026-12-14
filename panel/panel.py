@@ -387,16 +387,19 @@ def svc_active(name):
     return 'unknown'
 
 def svc_status(name):
-    active = svc_active(name)
-    en = run(['systemctl', 'is-enabled', name], timeout=5)[1].strip().splitlines()
-    enabled = en[0].strip() if en and en[0].strip() in (
-        'enabled', 'disabled', 'static', 'masked', 'indirect') else 'unknown'
-    code, out = run(['systemctl', 'show', name, '-p', 'ActiveEnterTimestamp', '-p', 'NRestarts'], timeout=5)
+    _, out = run(['systemctl', 'show', name, '-p', 'ActiveState', '-p', 'UnitFileState',
+                  '-p', 'ActiveEnterTimestamp', '-p', 'NRestarts'], timeout=5)
     info = {}
     for line in out.splitlines():
         if '=' in line:
             k, v = line.split('=', 1)
             info[k] = v
+    active = info.get('ActiveState', '').strip()
+    if active not in ('active', 'inactive', 'failed', 'activating', 'deactivating'):
+        active = 'unknown'
+    enabled = info.get('UnitFileState', '').strip()
+    if enabled not in ('enabled', 'disabled', 'static', 'masked', 'indirect'):
+        enabled = 'unknown'
     since = info.get('ActiveEnterTimestamp', '').strip()
     return {'name': name, 'active': active, 'enabled': enabled,
             'since': since[:19],
@@ -550,6 +553,7 @@ IPV6_TARGETS = [('2606:4700:4700::1111', 443),   # Cloudflare
                 ('2001:4860:4860::8888', 443),   # Google
                 ('2620:fe::fe', 443)]            # Quad9
 _ipv6_cache  = {'ts': 0.0, 'res': None}
+_ipv6_lock = threading.Lock()
 
 
 def ipv6_addrs():
@@ -642,12 +646,20 @@ def set_ipv6_mode(mode):
     return ipv6_state()
 
 
-def ipv6_state(force=False):
-    now = time.time()
-    if force or _ipv6_cache['res'] is None or now - _ipv6_cache['ts'] > IPV6_TTL:
-        _ipv6_cache['res'] = ipv6_probe()
-        _ipv6_cache['ts'] = now
-    det = dict(_ipv6_cache['res'])
+def ipv6_state(force=False, cached_only=False):
+    # 冷启动首屏不等待探测；多个标签页同时刷新时只执行一次。
+    if not _ipv6_lock.acquire(blocking=not cached_only):
+        return None
+    try:
+        age = time.monotonic() - _ipv6_cache['ts']
+        if force or _ipv6_cache['res'] is None or age > IPV6_TTL:
+            if cached_only:
+                return None
+            _ipv6_cache.update(res=ipv6_probe(), ts=time.monotonic())
+            age = 0
+        det = dict(_ipv6_cache['res'])
+    finally:
+        _ipv6_lock.release()
     mode = ipv6_mode()
     if mode == 'on':
         enabled, why = True, '手动启用'
@@ -656,7 +668,7 @@ def ipv6_state(force=False):
     else:
         enabled, why = bool(det['ok']), '自动检测'
     return {'mode': mode, 'enabled': enabled, 'why': why,
-            'detected': det, 'age': int(now - _ipv6_cache['ts'])}
+            'detected': det, 'age': int(age)}
 
 
 def ipv6_enabled():
@@ -820,13 +832,13 @@ def merge_creds(nodes):
     if changed:
         save_creds(creds)
 
-def resolve_creds(node):
+def resolve_creds(node, creds=None):
     """把节点里 __KEEP__ / 缺失的凭据，用池子里的真实值补齐（原地修改）"""
     c = node.get('cert') or {}
     if c.get('mode') != 'dns':
         return
     prov = c.get('provider') or 'cloudflare'
-    pool = load_creds().get(prov, {})
+    pool = (load_creds() if creds is None else creds).get(prov, {})
     if not pool:
         return
     env = c.setdefault('dnsEnv', {})
@@ -1371,9 +1383,42 @@ def render_singbox_inbounds(n, ipv6=True):
 # 校验
 # ============================================================
 
-def validate_node(n, all_nodes, g):
+def _index_number(value):
+    try:
+        return int(value or 0)
+    except (ValueError, TypeError, OverflowError):
+        return None
+
+
+class ValidationIndex:
+    """仅在一次校验中复用，不跨请求缓存文件或凭据。"""
+    def __init__(self, nodes):
+        self.ids = {}
+        self.ports = {}
+        self.certs = {}
+        self._creds = None
+        for node in nodes:
+            if node.get('owner') == 'v2bx':
+                nid = _index_number(node.get('nodeId'))
+                if nid:
+                    self.ids.setdefault(nid, set()).add(node.get('uid'))
+            for field in ('listenPort', 'stlsDetourPort'):
+                port = _index_number(node.get(field))
+                if port:
+                    self.ports.setdefault(port, []).append((node, field))
+
+    @property
+    def creds(self):
+        if self._creds is None:
+            self._creds = load_creds()
+        return self._creds
+
+
+def validate_node(n, all_nodes, g, index=None):
     """返回 [{level, field, msg}]"""
     out = []
+    if index is None:
+        index = ValidationIndex(all_nodes)
     normalize_cert(n)
     t = n.get('nodeType')
     meta = PROTOCOLS.get(t)
@@ -1408,8 +1453,7 @@ def validate_node(n, all_nodes, g):
             nid = int(n.get('nodeId') or 0)
             if nid <= 0:
                 out.append({'level': 'error', 'field': 'nodeId', 'msg': 'NodeID 必须是正整数'})
-            elif any(int(x.get('nodeId') or 0) == nid and x.get('uid') != n.get('uid')
-                     for x in all_nodes if x.get('owner') == 'v2bx'):
+            elif index.ids.get(nid) and index.ids[nid] != {n.get('uid')}:
                 out.append({'level': 'error', 'field': 'nodeId',
                             'msg': f'NodeID <code>{nid}</code> 已被另一个节点占用'})
         except Exception:
@@ -1423,15 +1467,13 @@ def validate_node(n, all_nodes, g):
                 out.append({'level': 'error', 'field': 'listenPort',
                             'msg': f'端口 <code>{port}</code> 非法（1-65535）'})
             else:
-                for other in all_nodes:
+                for other, field in index.ports.get(port, ()):
                     if other.get('uid') == n.get('uid'):
                         continue
-                    op = int(other.get('listenPort') or 0)
-                    if op == port:
+                    if field == 'listenPort':
                         out.append({'level': 'error', 'field': 'listenPort',
                                     'msg': f'端口 <code>{port}</code> 已被「{other.get("remark") or other.get("nodeType")}」占用'})
-                    od = int(other.get('stlsDetourPort') or 0)
-                    if od == port:
+                    else:
                         out.append({'level': 'error', 'field': 'listenPort',
                                     'msg': f'端口 <code>{port}</code> 与另一节点的内层端口冲突'})
                 if n.get('stlsDetourPort'):
@@ -1444,7 +1486,7 @@ def validate_node(n, all_nodes, g):
             out.append({'level': 'error', 'field': 'listenPort', 'msg': '端口必须是数字'})
 
         # UDP 区间劫持提醒
-        if t in ('hysteria2', 'tuic') and 50000 <= int(n.get('listenPort') or 0) <= 51000:
+        if t in ('hysteria2', 'tuic') and 50000 <= (_index_number(n.get('listenPort')) or 0) <= 51000:
             out.append({'level': 'warn', 'field': 'listenPort',
                         'msg': 'UDP 端口落在 50000-51000，若机器上有 nat REDIRECT 规则会把包劫走，'
                                '部署后请执行 <code>iptables -t nat -L PREROUTING -n</code> 核对'})
@@ -1478,7 +1520,10 @@ def validate_node(n, all_nodes, g):
             # certFile 是空的，不应该报 error 卡住保存。只在路径已有值时检查状态。
             cf = c.get('certFile') or ''
             if cf:
-                info = cert_info(cf, c.get('domain'))
+                key = (cf, c.get('domain'))
+                if key not in index.certs:
+                    index.certs[key] = cert_info(*key)
+                info = index.certs[key]
                 if info['state'] == 'missing':
                     out.append({'level': 'info', 'field': 'cert.certFile',
                                 'msg': '自签证书还没生成，部署时面板会自动补一张'
@@ -1503,7 +1548,7 @@ def validate_node(n, all_nodes, g):
                 # 校验要连凭据池一起看：节点自己的 dnsEnv 常常是空的（界面上
                 # 明确写着「已从凭据池继承」），只查节点自己就会误报「还缺凭据」，
                 # 用户照着提示去填、填完还是同样的错，只能干瞪眼。
-                merged = dict(load_creds().get(prov, {}))
+                merged = dict(index.creds.get(prov, {}))
                 for k, v in (c.get('dnsEnv') or {}).items():
                     if v and v not in (MASK, '••••••••'):
                         merged[k] = v
@@ -1593,7 +1638,7 @@ def validate_global(nodes, g):
     for n in nodes:
         if n.get('owner') != 'singbox':
             continue
-        p = int(n.get('listenPort') or 0)
+        p = _index_number(n.get('listenPort'))
         if p and p in used:
             out.append({'level': 'error', 'field': 'listenPort',
                         'msg': f'端口 <code>{p}</code> 同时被「{used[p]}」和「{n.get("remark") or n.get("nodeType")}」使用'})
@@ -1637,6 +1682,9 @@ class Store:
     def load_all(self):
         v2bx_cfg = self.read_json(V2BX_CONFIG, {})
         sb_cfg = self.read_json(SINGBOX_CONFIG, {})
+        return self.parse_all(v2bx_cfg, sb_cfg)
+
+    def parse_all(self, v2bx_cfg, sb_cfg):
         nodes = parse_v2bx_nodes(v2bx_cfg) + parse_singbox_nodes(sb_cfg)
         return nodes, self.global_cfg(v2bx_cfg)
 
@@ -1751,8 +1799,9 @@ class Store:
                      or (target == 'v2bx' and n.get('owner') == 'v2bx')
                      or (target == 'singbox' and n.get('owner') == 'singbox')]
             errs = validate_global(nodes, g)
+            index = ValidationIndex(scope)
             for n in scope:
-                errs += validate_node(n, scope, g)
+                errs += validate_node(n, scope, g, index)
             hard = [e for e in errs if e['level'] == 'error']
             if hard:
                 steps.append({'name': '配置校验', 'ok': False, 'detail': f'{len(hard)} 个错误'})
@@ -1987,14 +2036,20 @@ def read_connect():
     try:
         cfg = json.loads(V2BX_CONFIG.read_text())
     except FileNotFoundError:
-        return {
-            'apiHost': '', 'apiKey': '', 'hasKey': False, 'core': 'sing',
-            'configExists': False, 'nodes': [],
-            'service': svc_status(V2BX_SERVICE), 'path': str(V2BX_CONFIG),
-        }
+        cfg = None
     except Exception as e:
         return {'error': f'config.json 解析失败：{e}', 'configExists': True,
                 'path': str(V2BX_CONFIG)}
+    return connect_summary(cfg, svc_status(V2BX_SERVICE))
+
+
+def connect_summary(cfg, status):
+    if cfg is None:
+        return {
+            'apiHost': '', 'apiKey': '', 'hasKey': False, 'core': 'sing',
+            'configExists': False, 'nodes': [],
+            'service': status, 'path': str(V2BX_CONFIG),
+        }
 
     core = 'sing'
     for c in cfg.get('Cores') or []:
@@ -2019,7 +2074,7 @@ def read_connect():
         'core': core,
         'configExists': True,
         'path': str(V2BX_CONFIG),
-        'service': svc_status(V2BX_SERVICE),
+        'service': status,
         'templateIgnored': len(raw_nodes) - len(real_nodes),
         'nodes': [{'nodeId': nd.get('NodeID', 0),
                    'nodeType': nd.get('NodeType', 'vless'),
@@ -2664,6 +2719,63 @@ def cert_job_start(domain, mode, provider, dns_env, email, out_dir, node=None):
 auth = Auth()
 store = Store()
 
+# 只并行执行独立、只读的查询，并限制整个面板的并发子进程数量。
+_snapshot_pool = concurrent.futures.ThreadPoolExecutor(max_workers=5)
+
+
+def _binary_version(path):
+    if not Path(path).exists():
+        return ''
+    code, out = run([path, 'version'], timeout=8)
+    return out.strip().splitlines()[0] if code == 0 and out.strip() else ''
+
+
+def _service_snapshot():
+    v2bx = _snapshot_pool.submit(svc_status, V2BX_SERVICE)
+    singbox = _snapshot_pool.submit(svc_status, SINGBOX_SERVICE)
+    return {'v2bx': v2bx.result(), 'singbox': singbox.result()}
+
+
+def panel_meta():
+    sb = _snapshot_pool.submit(_binary_version, SINGBOX_BIN)
+    v2 = _snapshot_pool.submit(_binary_version, V2BX_BIN)
+    services = _service_snapshot()
+    caps = {'singbox_version': sb.result(), 'v2bx_version': v2.result()}
+    return {
+        'protocols': PROTOCOLS,
+        'certModes': CERT_MODES,
+        'providers': DNS_PROVIDERS,
+        'providerEnv': {k: flatten_env_keys(k) for k in PROVIDER_ENV},
+        'providerFields': {k: provider_fields(k) for k in DNS_PROVIDERS},
+        'creds': masked_creds(),
+        'services': services,
+        'paths': {
+            'v2bx': str(V2BX_CONFIG),
+            'singbox': str(SINGBOX_CONFIG),
+        },
+        'caps': caps,
+    }
+
+
+def panel_snapshot(bootstrap=False):
+    # 一次读取供三个视图使用。旧 /api/state 仍返回完整探测结果。
+    cfg = store.read_json(V2BX_CONFIG, None)
+    sb_cfg = store.read_json(SINGBOX_CONFIG, {})
+    nodes, g = store.parse_all(cfg if cfg is not None else {}, sb_cfg)
+    ports = _snapshot_pool.submit(store.current_ports)
+    meta = panel_meta() if bootstrap else None
+    services = meta['services'] if bootstrap else _service_snapshot()
+    state = {
+        'nodes': nodes, 'global': g, 'services': services,
+        'ports': ports.result(), 'ipv6': ipv6_state(cached_only=bootstrap),
+        'time': now_str(),
+    }
+    if not bootstrap:
+        return state
+    return {'meta': meta, 'state': state,
+            'connect': connect_summary(cfg, services['v2bx'])}
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = 'V2bXPanel/1.0'
     protocol_version = 'HTTP/1.1'
@@ -2763,37 +2875,11 @@ class Handler(BaseHTTPRequestHandler):
         if not self._authed():
             return self._err('未登录', 401)
 
+        if p == '/api/bootstrap':
+            return self._json(panel_snapshot(bootstrap=True))
+
         if p == '/api/meta':
-            sb_ver = ''
-            if Path(SINGBOX_BIN).exists():
-                c, o = run([SINGBOX_BIN, 'version'], timeout=8)
-                if c == 0:
-                    sb_ver = o.strip().splitlines()[0] if o.strip() else ''
-            v2bx_ver = ''
-            if Path(V2BX_BIN).exists():
-                c, o = run([V2BX_BIN, 'version'], timeout=8)
-                if c == 0:
-                    v2bx_ver = o.strip().splitlines()[0] if o.strip() else ''
-            return self._json({
-                'protocols': PROTOCOLS,
-                'certModes': CERT_MODES,
-                'providers': DNS_PROVIDERS,
-                'providerEnv': {k: flatten_env_keys(k) for k in PROVIDER_ENV},
-                'providerFields': {k: provider_fields(k) for k in DNS_PROVIDERS},
-                'creds': masked_creds(),
-                'services': {
-                    'v2bx': svc_status(V2BX_SERVICE),
-                    'singbox': svc_status(SINGBOX_SERVICE),
-                },
-                'paths': {
-                    'v2bx': str(V2BX_CONFIG),
-                    'singbox': str(SINGBOX_CONFIG),
-                },
-                'caps': {
-                    'singbox_version': sb_ver,
-                    'v2bx_version': v2bx_ver,
-                },
-            })
+            return self._json(panel_meta())
 
         if p == '/api/ipv6':
             q = parse_qs(urlparse(self.path).query)
@@ -2801,18 +2887,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(ipv6_state(force=force))
 
         if p == '/api/state':
-            nodes, g = store.load_all()
-            return self._json({
-                'nodes': nodes,
-                'global': g,
-                'services': {
-                    'v2bx': svc_status(V2BX_SERVICE),
-                    'singbox': svc_status(SINGBOX_SERVICE),
-                },
-                'ports': store.current_ports(),
-                'ipv6': ipv6_state(),
-                'time': now_str(),
-            })
+            return self._json(panel_snapshot())
 
         if p == '/api/logs':
             q = parse_qs(urlparse(self.path).query)
@@ -2903,11 +2978,13 @@ class Handler(BaseHTTPRequestHandler):
             b = self._body() or {}
             nodes = b.get('nodes') or []
             g = b.get('global') or {}
+            index = ValidationIndex(nodes)
             for n in nodes:
-                resolve_creds(n)
+                if (n.get('cert') or {}).get('mode') == 'dns':
+                    resolve_creds(n, index.creds)
             errs = validate_global(nodes, g)
             for n in nodes:
-                for e in validate_node(n, nodes, g):
+                for e in validate_node(n, nodes, g, index):
                     e['uid'] = n.get('uid', '')
                     errs.append(e)
             return self._json({'errors': errs,
