@@ -31,4 +31,4 @@ jobs:
       - name: Run isolated panel tests
         env:
           PYTHONDONTWRITEBYTECODE: 1
-        run: python3 -m unittest discover -s panel/tests -v
+        run: python3 -m unittest discover -s panel -p "test_*.py" -v
