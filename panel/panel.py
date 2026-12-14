@@ -28,6 +28,9 @@ import secrets
 import hashlib
 import threading
 import subprocess
+import signal
+import selectors
+from collections import deque
 import tarfile
 import tempfile
 import urllib.error
@@ -1530,8 +1533,7 @@ def validate_node(n, all_nodes, g, index=None):
                                        '（也可以在节点页点「生成自签证书」立刻生成）'})
                 elif info['state'] == 'expired':
                     out.append({'level': 'warn', 'field': 'cert.certFile',
-                                'msg': f'自签证书已过期（{info["notAfter"]}），部署时不会自动覆盖，'
-                                       f'请点「生成自签证书」重新生成'})
+                                'msg': f'自签证书已过期（{info["notAfter"]}），部署时将自动重新生成'})
                 elif info['state'] == 'mismatch':
                     out.append({'level': 'warn', 'field': 'cert.certFile',
                                 'msg': f'证书里的域名（{info["cn"]}）和当前填的 '
@@ -1829,7 +1831,7 @@ class Store:
                 domain = (c.get('domain') or '').strip()
                 if not domain:
                     continue
-                info = cert_info(c.get('certFile'), domain)
+                info = cert_info(c.get('certFile'), domain, c.get('keyFile') or '')
                 if info['state'] in ('ok', 'expiring'):
                     continue
                 r = self_sign(domain, c.get('certFile'), c.get('keyFile'))
@@ -2222,66 +2224,112 @@ def normalize_cert(n):
         c['keyFile'] = str(key)
 
 
-def cert_info(path, domain=None):
-    """读证书状态：missing / ok / expiring / expired / mismatch"""
-    out = {'state': 'missing', 'notAfter': '', 'cn': '', 'issuer': '', 'days': None}
-    if not path or not Path(path).exists():
-        return out
-    code, txt = run(['openssl', 'x509', '-in', str(path), '-noout',
-                     '-enddate', '-subject'], timeout=10)
-    if code != 0:
-        out['state'] = 'invalid'
-        return out
-    m = re.search(r'notAfter=(.+)', txt)
-    if m:
-        raw = m.group(1).strip()
-        out['notAfter'] = raw
-        try:
-            # 形如 Mar  1 12:00:00 2035 GMT
-            exp = datetime.strptime(raw.replace('GMT', '').strip(), '%b %d %H:%M:%S %Y')
-            days = (exp - datetime.now()).days
-            out['days'] = days
-            out['state'] = 'expired' if days < 0 else ('expiring' if days < 14 else 'ok')
-        except Exception:
-            out['state'] = 'ok'
-    else:
-        out['state'] = 'ok'
-    ms = re.search(r'subject=.*?CN\s*=\s*([^,\n/]+)', txt)
-    if ms:
-        out['cn'] = ms.group(1).strip()
+def _dns_matches(pattern, domain):
+    pattern, domain = pattern.lower(), domain.strip().lower()
+    return (pattern == domain or
+            (pattern.startswith('*.') and domain.count('.') == pattern.count('.')
+             and bool(domain.split('.')[0]) and domain.endswith(pattern[1:])))
 
-    # 单独取 issuer：判断是不是自签（issuer 与 subject 相同就是自签）。
-    # 自签证书客户端不跳过验证一定握手失败，这是 hy2/trojan 连不上最常见的原因。
-    code, itxt = run(['openssl', 'x509', '-in', str(path), '-noout', '-issuer'], timeout=10)
-    if code == 0 and itxt:
-        mi = re.search(r'CN\s*=\s*([^,\n/]+)', itxt)
-        out['issuer'] = mi.group(1).strip() if mi else ''
-    out['self_signed'] = bool(out['issuer'] and out['cn'] and
-                              out['issuer'].strip().lower() == out['cn'].strip().lower())
 
-    if domain and out['state'] in ('ok', 'expiring'):
-        code, san = run(['openssl', 'x509', '-in', str(path), '-noout',
-                         '-ext', 'subjectAltName'], timeout=10)
-        names = re.findall(r'DNS:([^,\s]+)', san or '')
-        want = domain.strip().lower()
-        if names:
-            hit = any(nm.lower() == want for nm in names)
-            if not hit and want.startswith('*.'):
-                hit = any(nm.lower() == want for nm in names)
-            if not hit:
-                out['state'] = 'mismatch'
-        elif out['cn'] and out['cn'].lower() != want:
+def cert_info(path, domain=None, key=None):
+    """Inspect files, never infer which certificate a running service serves."""
+    out = dict(state='missing', notAfter='', cn='', issuer='', days=None,
+               keyChecked=False, activation='unverified')
+    if not path or not Path(path).is_file():
+        return out
+    try:
+        leaf = ssl._ssl._test_decode_cert(str(path))
+        def cn(field):
+            return next((v for group in leaf[field] for k, v in group if k == 'commonName'), '')
+        now = time.time()
+        left = ssl.cert_time_to_seconds(leaf['notAfter']) - now
+        out.update(cn=cn('subject'), issuer=cn('issuer'), notAfter=leaf['notAfter'],
+                   days=int(left // 86400), self_signed=leaf['subject'] == leaf['issuer'])
+        sans = [v for k, v in leaf.get('subjectAltName', ()) if k == 'DNS']
+        if left <= 0:
+            out['state'] = 'expired'
+        elif ssl.cert_time_to_seconds(leaf['notBefore']) > now:
+            out['state'] = 'not_yet_valid'
+        elif domain and not any(_dns_matches(n, domain) for n in (sans or [out['cn']])):
             out['state'] = 'mismatch'
+        elif key is not None and (not key or not Path(key).is_file()):
+            out['state'] = 'key_missing'
+        else:
+            out['state'] = 'expiring' if left < 14 * 86400 else 'ok'
+            if key is not None:
+                try:
+                    ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER).load_cert_chain(
+                        str(path), str(key), password=lambda: b'')
+                    out['keyChecked'] = True
+                except (OSError, ValueError):
+                    out['state'] = 'key_invalid'
+    except (OSError, ValueError, KeyError, OverflowError, AttributeError):
+        out['state'] = 'invalid'
     return out
 
 
+_CERT_WRITE = threading.RLock()
+
+
+def _publish_pair(domain, source, private, cert, key, public=True):
+    """Stage beside each target; rollback on a failed rename. No service restart."""
+    cert, key = Path(cert), Path(key)
+    if cert.resolve() == key.resolve() or cert.is_symlink() or key.is_symlink():
+        raise ValueError('证书和私钥须使用两个独立的非符号链接文件')
+    for path in (cert, key):
+        path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=str(cert.parent)) as a, \
+            tempfile.TemporaryDirectory(dir=str(key.parent)) as b:
+        chain, secret = Path(a) / 'chain', Path(b) / 'secret'
+        shutil.copyfile(source, chain)
+        shutil.copyfile(private, secret)
+        os.chmod(chain, 0o644)
+        os.chmod(secret, 0o600)
+        info = cert_info(chain, domain, secret)
+        if info['state'] not in ('ok', 'expiring') or not info['keyChecked']:
+            raise ValueError('证书或私钥校验失败：' + info['state'])
+        if public:
+            if info['self_signed']:
+                raise ValueError('不能使用自签证书作为 CA 签发结果')
+            rc, _ = run(['openssl', 'verify', '-purpose', 'sslserver', '-untrusted',
+                         str(chain), str(chain)], timeout=10)
+            if rc != 0:
+                raise ValueError('证书链未通过本机信任校验')
+        old = Path(b) / 'previous'
+        if key.exists():
+            os.link(key, old)
+        os.replace(secret, key)
+        try:
+            os.replace(chain, cert)
+        except OSError:
+            if old.exists():
+                os.replace(old, key)
+            else:
+                key.unlink()
+            raise
+
+
 def self_sign(domain, cert_file, key_file, days=3650):
+    with _CERT_WRITE, tempfile.TemporaryDirectory() as tmp:
+        crt, key = Path(tmp) / 'cert', Path(tmp) / 'key'
+        result = _generate_self(domain, crt, key, days)
+        if result.get('ok'):
+            try:
+                _publish_pair(domain, crt, key, cert_file, key_file, public=False)
+            except (OSError, ValueError) as exc:
+                return dict(ok=False, log=str(exc), reason=str(exc))
+            result.update(certFile=str(cert_file), keyFile=str(key_file),
+                          activation='pending_deploy')
+        return result
+
+
+def _generate_self(domain, cert_file, key_file, days):
     """用 openssl 生成自签证书（EC P-256，带 SAN）。
 
     走临时配置文件而不是 -addext：CentOS 7 的 openssl 1.0.2 不认 -addext，
     写配置文件在 1.0.2 / 1.1.1 / 3.x 上都能用。
     """
-    if not DOMAIN_RE.match(domain or ''):
+    if not DOMAIN_RE.fullmatch(domain or ''):
         return {'ok': False, 'log': f'域名格式不合法: {domain}'}
     if not shutil.which('openssl'):
         return {'ok': False, 'log': '系统没有 openssl，无法生成自签证书（apt install openssl）'}
@@ -2327,9 +2375,9 @@ def self_sign(domain, cert_file, key_file, days=3650):
             'certFile': str(cert_file), 'keyFile': str(key_file), 'mode': 'self'}
 
 
-def cert_brief(path, domain=''):
+def cert_brief(path, domain='', key=None):
     """给前端展示用的证书摘要（域名/签发者/到期/是否自签）"""
-    info = cert_info(str(path), domain)
+    info = cert_info(str(path), domain, key)
     return {
         'path': str(path),
         'domain': domain,
@@ -2459,22 +2507,16 @@ def install_acme(email='', logger=None):
 
         env = dict(os.environ)
         env['HOME'] = env.get('HOME') or '/root'
-        args = ['sh', str(top / 'acme.sh'), '--install']
+        args = ['sh', str(top / 'acme.sh'), '--install', '--nocron']
         if email:
             args += ['-m', email]
         _emit('· 执行安装脚本')
         # cwd 必须是脚本所在目录：acme.sh 的 install 里用的是
         # `cp acme.sh "$_c_home"` 这种相对路径，换个目录就 cp 不到
-        p = subprocess.Popen(args, stdout=subprocess.PIPE,
-                             stderr=subprocess.STDOUT, text=True,
-                             bufsize=1, env=env, cwd=str(top))
-        tail = []
-        for line in iter(p.stdout.readline, ''):
-            line = line.rstrip('\n')
-            if line:
-                tail.append(line)
-                _emit('  ' + line)
-        p.wait(timeout=120)
+        rc, output = _run_acme(args, 120, env, _emit, cwd=str(top))
+        tail = output.splitlines()
+        if rc != 0:
+            return False, f'acme.sh 安装失败（退出码 {rc}）'
 
         if not Path(ACME).exists():
             return False, f'安装脚本跑完了，但没找到 {ACME}'
@@ -2491,7 +2533,55 @@ def install_acme(email='', logger=None):
         shutil.rmtree(tmpdir, ignore_errors=True)
 
 
+def _run_acme(args, timeout, env, emit, cwd=None):
+    # A blocking readline cannot enforce a deadline on a silent child.
+    lines = deque(maxlen=256)
+    deadline = time.monotonic() + timeout
+    def record(raw):
+        line = raw.decode('utf8', 'replace').strip()[:2048]
+        if line:
+            lines.append(line)
+            emit(line)
+    with subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                          env=env, cwd=cwd, start_new_session=True) as proc, selectors.DefaultSelector() as sel:
+        sel.register(proc.stdout, selectors.EVENT_READ)
+        pending = b''
+        try:
+            while True:
+                left = deadline - time.monotonic()
+                if left <= 0 or not sel.select(left):
+                    raise subprocess.TimeoutExpired(args, timeout)
+                data = os.read(proc.stdout.fileno(), 8192)
+                if not data:
+                    record(pending)
+                    proc.wait(timeout=max(0, deadline - time.monotonic()))
+                    break
+                *complete, pending = (pending + data).split(b'\n')
+                pending = pending[:8192]
+                for line in complete:
+                    record(line)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            record(f'acme.sh 超时（{timeout} 秒），已终止'.encode())
+            return 124, '\n'.join(lines)
+        return proc.returncode, '\n'.join(lines)
+
+
 def issue_cert(domain, mode, provider, dns_env, email, out_dir, node=None, logger=None):
+    if not _CERT_WRITE.acquire(blocking=False):
+        return dict(ok=False, reason='已有证书任务在执行，请稍后重试', log='')
+    try:
+        return _issue_cert(domain, mode, provider, dns_env, email, out_dir, node, logger)
+    except (OSError, ValueError) as exc:
+        return dict(ok=False, reason=str(exc), log='')
+    finally:
+        _CERT_WRITE.release()
+
+
+def _issue_cert(domain, mode, provider, dns_env, email, out_dir, node=None, logger=None):
     """签发/生成证书。
 
     返回 {ok, log, certFile, keyFile, certInfo, existed?, delegated?, reason?}
@@ -2517,8 +2607,10 @@ def issue_cert(domain, mode, provider, dns_env, email, out_dir, node=None, logge
     for k, v in (dns_env or {}).items():
         if v and v not in (MASK, '••••••••'):
             env_vals[k] = v
-    if not env_vals and provider:
+    if not env_vals and provider and mode == 'dns':
         env_vals = dict(load_creds().get(provider, {}))
+    allowed = set(flatten_env_keys(provider)) if mode == 'dns' else set()
+    env_vals = {k: v for k, v in env_vals.items() if k in allowed and isinstance(v, str)}
 
     crt, key = cert_paths(domain)
     if out_dir and str(out_dir) not in ('/etc/V2bX', ''):
@@ -2532,7 +2624,7 @@ def issue_cert(domain, mode, provider, dns_env, email, out_dir, node=None, logge
         _emit('完成' if r.get('ok') else '生成失败')
         if not r.get('ok'):
             r.setdefault('reason', 'openssl 生成失败')
-        r['certInfo'] = cert_brief(crt, domain)
+        r['certInfo'] = cert_brief(crt, domain, key)
         return r
 
     if mode not in ('dns', 'http'):
@@ -2542,32 +2634,30 @@ def issue_cert(domain, mode, provider, dns_env, email, out_dir, node=None, logge
     # 这是「填了凭据点申请却提示失败」的根源之一：证书早就签好了，acme.sh
     # 发现域名没变会跳过并以非 0 退出，被当成失败弹出来。
     if crt.exists() and key.exists():
-        ci = cert_info(str(crt), domain)
+        ci = cert_info(str(crt), domain, key)
         if (ci.get('state') in ('ok', 'expiring') and not ci.get('self_signed')
-                and (ci.get('days') or 0) > 30):
+                and (ci.get('days') or 0) > 30 and
+                run(['openssl', 'verify', '-purpose', 'sslserver', '-untrusted',
+                     str(crt), str(crt)], timeout=10)[0] == 0):
             _emit(f'本地已有 {domain} 的有效证书')
             _emit(f'签发者：{ci.get("issuer") or "?"}　到期：{ci.get("notAfter")}'
                   f'（还剩 {ci.get("days")} 天）')
             _emit('未到续期时间，本次不重新申请')
-            return {'ok': True, 'existed': True,
+            return {'ok': True, 'existed': True, 'activation': 'unverified',
                     'log': f'本地已有 {domain} 的有效证书，本次没有重新申请。\n'
                            f'签发者：{ci.get("issuer") or "?"}\n'
                            f'到期：{ci.get("notAfter")}（还剩 {ci.get("days")} 天）\n'
                            f'文件：{crt}',
                     'certFile': str(crt), 'keyFile': str(key),
-                    'certInfo': cert_brief(crt, domain)}
+                    'certInfo': cert_brief(crt, domain, key)}
 
+    if mode == 'http' and domain.startswith('*.'):
+        return dict(ok=False, reason='通配符域名必须使用 DNS 验证', log='')
     if not Path(ACME).exists():
-        # 先自动装。装不上再退到 V2bX 内置 lego（保存重启时静默申请）
+        # 安装失败不可报告备用路径已成功。
         ok, ilog = install_acme(email, _emit)
         if not ok:
-            return {'ok': False, 'delegated': True,
-                    'reason': '自动安装 acme.sh 失败',
-                    'log': f'{ilog}\n\n'
-                           f'不影响签发：V2bX 启动时发现证书文件不存在，会用内置 lego '
-                           f'按 CertConfig 里的 Provider + DNSEnv 自动申请。\n'
-                           f'直接点「保存」再点「部署到服务器」，然后看日志里的 '
-                           f'obtain certificate 即可。'}
+            return dict(ok=False, reason='安装 acme.sh 失败，尚未签发', log=ilog)
 
     plugin = ACME_DNS_PLUGIN.get(provider or '')
     if mode == 'dns' and not plugin:
@@ -2575,104 +2665,48 @@ def issue_cert(domain, mode, provider, dns_env, email, out_dir, node=None, logge
                 'log': f'acme.sh 没有对应 {provider} 的 DNS 插件。'
                        f'可选：' + '、'.join(sorted(set(ACME_DNS_PLUGIN.values())))}
 
-    # ---- 2. acme.sh 里可能早就有这个域名的证书（签过但没装到这里）----
-    # 先直接装一次，能省掉一整轮 DNS 验证，几秒就出结果。
-    def _run_acme(args, timeout=240, env=None, quiet=False):
-        """跑 acme.sh，边跑边把每一行喂给 logger，返回 (returncode, 全量输出)。
+    # Never register temporary --install-cert targets: acme.sh persists them
+    # for cron. Isolate this request from legacy domain configs/reload hooks.
+    with tempfile.TemporaryDirectory(prefix='panel-acme-') as home:
+        return _request_chain(domain, mode, plugin, email, env_vals, home, crt, key, _emit)
 
-        quiet=True 时不往进度里推 —— 用于 install-cert 的预检：那时候
-        证书本来就可能不存在，acme.sh 会吐「not a cert name」之类的
-        噪音，显示出来只会让人以为出错了。
-        """
-        buf = []
-        try:
-            p = subprocess.Popen(args, stdout=subprocess.PIPE,
-                                 stderr=subprocess.STDOUT, text=True,
-                                 bufsize=1, env=env)
-        except Exception as e:
-            return 1, f'启动 acme.sh 失败：{e}'
-        t0 = time.time()
-        try:
-            for line in iter(p.stdout.readline, ''):
-                line = line.rstrip('\n')
-                if line:
-                    buf.append(line)
-                    if not quiet:
-                        _emit(line)
-                if time.time() - t0 > timeout:
-                    p.kill()
-                    buf.append(f'[超时] acme.sh 超过 {timeout} 秒没结束，已终止')
-                    _emit(buf[-1])
-                    break
-        finally:
-            try:
-                p.stdout.close()
-            except Exception:
-                pass
-            p.wait()
-        return p.returncode, '\n'.join(buf)
 
-    def _try_install(quiet=False):
-        c2 = [ACME, '--install-cert', '-d', domain, '--ecc',
-              '--fullchain-file', str(crt), '--key-file', str(key)]
-        rc, txt = _run_acme(c2, timeout=90, quiet=quiet)
-        return rc, txt
-
-    _emit('检查 acme.sh 本地是否已有该域名的证书…')
-    rr, ilog = _try_install(quiet=True)
-    if rr == 0 and crt.exists() and key.exists():
-        ci = cert_info(str(crt), domain)
-        if ci.get('state') in ('ok', 'expiring') and not ci.get('self_signed'):
-            _emit('本地已有有效证书，直接安装，不重新申请')
-            return {'ok': True, 'existed': True,
-                    'log': '从 acme.sh 已有的证书直接安装，没有重新申请。\n' + ilog[-1200:],
-                    'certFile': str(crt), 'keyFile': str(key),
-                    'certInfo': cert_brief(crt, domain)}
-    _emit('本地没有可用证书，开始向 Let\'s Encrypt 申请')
-
+def _request_chain(domain, mode, plugin, email, env_vals, home, crt, key, _emit):
     # ---- 3. 真正去申请 ----
     env = dict(os.environ)
     for k, v in env_vals.items():
         env[ACME_ENV_MAP.get(k, k)] = v
 
-    cmd = [ACME, '--issue', '--server', 'letsencrypt']
+    account = PANEL_DIR / 'acme-account'
+    account.mkdir(mode=0o700, parents=True, exist_ok=True)
+    cmd = [ACME, '--issue', '--config-home', str(account),
+           '--cert-home', home, '--server', 'letsencrypt']
     if mode == 'dns':
         cmd += ['--dns', plugin]
     else:
         cmd += ['--standalone']
-    cmd += ['-d', domain, '--keylength', 'ec-256', '--force']
+    cmd += ['-d', domain, '--keylength', 'ec-256']
     if email:
         cmd += ['--accountemail', email]
 
-    rc, log = _run_acme(cmd, timeout=240, env=env)
-
+    def redact(text):
+        for value in env_vals.values():
+            if value:
+                text = text.replace(value, '[已隐藏]')
+        return text
+    rc, log = _run_acme(cmd, timeout=240, env=env, emit=lambda line: _emit(redact(line)))
+    log = redact(log)
     if rc != 0:
-        low = log.lower()
-        # acme.sh 在「域名没变、未到续期时间」时会跳过并以非 0 退出 —— 这不是失败。
-        if 'domains not changed' in low or 'skipping' in low or 'cert success' in low:
-            if crt.exists() and key.exists():
-                ci = cert_info(str(crt), domain)
-                if ci.get('state') in ('ok', 'expiring'):
-                    _emit('acme.sh 判断证书仍在有效期内，跳过重签')
-                    return {'ok': True, 'existed': True,
-                            'log': 'acme.sh 判断证书还在有效期内，跳过重新申请。\n' + log[-2000:],
-                            'certFile': str(crt), 'keyFile': str(key),
-                            'certInfo': cert_brief(crt, domain)}
-        _emit('申请失败')
-        return {'ok': False, 'reason': acme_reason(log), 'log': log[-4000:]}
-
-    # ---- 4. 装到面板管理的路径 ----
-    # 不写 --reloadcmd：申请完就重启会造成一次无谓闪断，交给「部署」统一重启
-    _emit('安装证书到 ' + str(crt))
-    rr, ilog2 = _try_install()
-    log += '\n' + ilog2
-
-    ok = crt.exists() and key.exists()
-    out = {'ok': ok, 'log': log[-4000:], 'certFile': str(crt), 'keyFile': str(key),
-           'certInfo': cert_brief(crt, domain)}
-    if not ok:
-        out['reason'] = '证书签发成功但安装到目标路径失败'
-    return out
+        return dict(ok=False, reason=acme_reason(log) or f'申请未成功（退出码 {rc}）',
+                    log=log[-4000:])
+    issued = Path(home) / (domain + '_ecc')
+    _emit('校验证书、私钥和证书链…')
+    try:
+        _publish_pair(domain, issued / 'fullchain.cer', issued / (domain + '.key'), crt, key)
+    except (OSError, ValueError) as exc:
+        return dict(ok=False, reason=f'安装失败：{exc}', log=log[-4000:])
+    return dict(ok=True, log=log[-4000:], certFile=str(crt), keyFile=str(key),
+                certInfo=cert_brief(crt, domain, key), activation='pending_deploy')
 
 # ---- 证书申请任务：后台线程跑 acme.sh，前端轮询实时日志 ----
 # 同步接口要等 4 分钟才有响应，用户只能看着「申请中…」干等，看不出卡在哪。
@@ -2682,13 +2716,22 @@ _CERT_JOB_LOCK = threading.Lock()
 
 
 def cert_job_start(domain, mode, provider, dns_env, email, out_dir, node=None):
-    jid = secrets.token_hex(6)
+    domain = (domain or '').strip()
+    if not DOMAIN_RE.fullmatch(domain):
+        return dict(ok=False, msg='域名格式不合法')
+    jid = secrets.token_hex(12)
     job = {'id': jid, 'state': 'running', 'lines': [], 'result': None,
-           'domain': domain, 'mode': mode, 't0': time.time()}
+           'domain': domain, 'mode': mode, 't0': time.time(), 'base': 0,
+           'target': (domain.strip().lower(), mode, provider, out_dir, email)}
     with _CERT_JOB_LOCK:
         # 清掉半小时前的老任务，避免字典无限增长
-        for k in [k for k, v in CERT_JOBS.items() if time.time() - v['t0'] > 1800]:
+        for k in [k for k, v in CERT_JOBS.items() if 't1' in v and time.time() - v['t1'] > 1800]:
             CERT_JOBS.pop(k, None)
+        for current in CERT_JOBS.values():
+            if current['state'] == 'running':
+                if current['target'] == job['target']:
+                    return dict(ok=True, job=current['id'], reused=True)
+                return dict(ok=False, msg='另一项证书任务正在运行，请稍后重试')
         CERT_JOBS[jid] = job
 
     def _log(line):
@@ -2696,6 +2739,7 @@ def cert_job_start(domain, mode, provider, dns_env, email, out_dir, node=None):
             job['lines'].append(line)
             if len(job['lines']) > 1200:
                 del job['lines'][:400]
+                job['base'] += 400
 
     def _run():
         try:
@@ -2708,7 +2752,12 @@ def cert_job_start(domain, mode, provider, dns_env, email, out_dir, node=None):
             job['state'] = 'ok' if res.get('ok') else 'fail'
             job['t1'] = time.time()
 
-    threading.Thread(target=_run, daemon=True).start()
+    try:
+        threading.Thread(target=_run, daemon=True).start()
+    except RuntimeError:
+        with _CERT_JOB_LOCK:
+            CERT_JOBS.pop(jid, None)
+        return dict(ok=False, msg='后台线程启动失败，请稍后重试')
     return {'ok': True, 'job': jid}
 
 
@@ -2905,14 +2954,13 @@ class Handler(BaseHTTPRequestHandler):
             q = parse_qs(urlparse(self.path).query)
             path = (q.get('path') or [''])[0]
             domain = (q.get('domain') or [''])[0]
-            # 传进来的 path 可能是旧默认值（如 /etc/V2bX/fullchain.cer）或空，
-            # 只要文件不存在就按域名推导面板管理的路径 —— 这样刚打开表单、
-            # 还没点过「申请证书」也能看到机器上现有证书的真实状态。
-            if domain and (not path or not Path(path).exists()):
-                path = str(cert_paths(domain)[0])
+            # 显式指定的路径缺失不能回退到另一张证书。
+            key = (q.get('key') or [''])[0]
+            if domain and not path:
+                path, key = map(str, cert_paths(domain))
             if not path:
                 return self._err('缺少 path 或 domain')
-            out = cert_info(path, domain or None)
+            out = cert_info(path, domain or None, key)
             out['path'] = path
             return self._json(out)
 
@@ -2923,17 +2971,19 @@ class Handler(BaseHTTPRequestHandler):
                 since = int((q.get('since') or ['0'])[0] or 0)
             except ValueError:
                 since = 0
-            job = CERT_JOBS.get(jid)
-            if not job:
-                return self._err('任务不存在或已过期')
             with _CERT_JOB_LOCK:
-                lines = job['lines'][since:]
-                total = len(job['lines'])
-                state = job['state']
-                result = job['result']
-            return self._json({'ok': True, 'state': state, 'lines': lines,
-                               'total': total, 'result': result,
-                               'elapsed': round(time.time() - job['t0'], 1)})
+                job = CERT_JOBS.get(jid)
+                if job:
+                    base = job['base']
+                    end = base + len(job['lines'])
+                    start = min(end, max(base, since))
+                    snapshot = dict(ok=True, state=job['state'], lines=job['lines'][start-base:],
+                                    total=end, next=end, dropped=max(0, base-max(0, since)),
+                                    result=job['result'],
+                                    elapsed=round(job.get('t1', time.time()) - job['t0'], 1))
+            if not job:
+                return self._err('任务不存在或已过期', 404)
+            return self._json(snapshot)
 
         if p == '/api/connect':
             return self._json(read_connect())

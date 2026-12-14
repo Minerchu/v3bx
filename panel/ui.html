@@ -1038,7 +1038,9 @@ function renderForm() {
 }
 
 /* 证书状态：文件在不在、还剩几天、CN 对不对 */
+let certStatSeq = 0;
 function refreshCertStat() {
+  const seq = ++certStatSeq;
   const box = $('#certStat');
   if (!box) return;
   const c = (S.editing && S.editing.cert) || {};
@@ -1046,9 +1048,12 @@ function refreshCertStat() {
   // 只传域名也行：后端会按面板命名规则推导证书路径，
   // 这样刚打开表单（还没点过申请）也能看到机器上现有证书的真实状态。
   api('/api/cert/status?path=' + encodeURIComponent(c.certFile || '') +
+      '&key=' + encodeURIComponent(c.keyFile || '') +
       '&domain=' + encodeURIComponent(c.domain || ''))
     .then(d => {
-      const LBL = {ok:'有效', expiring:'快过期', expired:'已过期', missing:'这台机器上还没有证书',
+      if (seq !== certStatSeq) return;
+      const LBL = {ok:'文件校验通过', key_missing:'缺少私钥', key_invalid:'私钥不匹配或不可读',
+                   not_yet_valid:'尚未生效', expiring:'快过期', expired:'已过期', missing:'这台机器上还没有证书',
                    mismatch:'域名不匹配', invalid:'文件无法解析'};
       const col = d.state === 'ok' ? 'var(--ok)'
                 : d.state === 'expiring' ? 'var(--warn)'
@@ -1060,9 +1065,10 @@ function refreshCertStat() {
         s += ' <span style="color:' + (d.self_signed ? 'var(--warn)' : 'var(--dim2)') + '">' +
           esc(d.self_signed ? '自签' : d.issuer) + '</span>';
       }
+      if (d.keyChecked) s += ' · 服务加载状态未验证';
       box.innerHTML = s;
     })
-    .catch(() => { box.textContent = '状态读取失败'; });
+    .catch(() => { if (seq === certStatSeq) box.textContent = '状态读取失败'; });
 }
 
 /* 表单内实时校验：只显示当前节点自己的问题 */
@@ -1327,6 +1333,7 @@ function renderCertSteps(active, done, failed) {
 }
 
 let certJobTimer = null;
+let certPollSeq = 0;
 let certJobLines = [];
 
 async function doIssue() {
@@ -1374,7 +1381,8 @@ function openCertProgress(domain, isSelf) {
 }
 
 async function pollCertJob(jid, c, btn) {
-  let since = 0;
+  const seq = ++certPollSeq;
+  let failures = 0, since = 0;
   let active = 0;
   if (certJobTimer) { clearTimeout(certJobTimer); certJobTimer = null; }
   const tick = async () => {
@@ -1382,16 +1390,25 @@ async function pollCertJob(jid, c, btn) {
     try {
       d = await api('/api/cert/job?id=' + jid + '&since=' + since);
     } catch (e) {
-      certJobTimer = setTimeout(tick, 1500);
+      if (seq !== certPollSeq) return;
+      if (++failures < 4 && !/任务不存在|登录已失效/.test(e.message)) {
+        certJobTimer = setTimeout(tick, 1500);
+        return;
+      }
+      if (btn) btn.disabled = false;
+      $('#mResultTitle').textContent = '任务状态未知，请刷新证书状态';
+      toast(e.message, 'warn');
       return;
     }
+    if (seq !== certPollSeq) return;
+    failures = 0;
+    since = Number.isInteger(d.next) ? d.next : since + (d.lines || []).length;
     if (d.lines && d.lines.length) {
-      since += d.lines.length;
-      certJobLines = certJobLines.concat(d.lines);
+      if (d.dropped) d.lines.unshift('…已省略 ' + d.dropped + ' 条较早日志');
+      certJobLines = certJobLines.concat(d.lines).slice(-1201);
       const box = document.getElementById('certLog');
       if (box) {
-        if (box.textContent === '等待 acme.sh 输出…') box.textContent = '';
-        box.textContent += (box.textContent ? '\n' : '') + d.lines.join('\n');
+        box.textContent = certJobLines.join('\n');
         box.scrollTop = box.scrollHeight;
       }
       active = Math.max(active, certStepIndex(certJobLines));
@@ -1407,40 +1424,29 @@ async function pollCertJob(jid, c, btn) {
 function finishCertJob(r, c, btn) {
   if (btn) btn.disabled = false;
   const isSelf = c.mode === 'self';
-  const rawLog = certJobLines.join('\n') || '无输出';
+  const rawLog = certJobLines.join('\n') || r.log || '无输出';
   if (r.ok) {
+    if (!S.editing || S.editing.cert !== c || (r.certInfo && r.certInfo.domain !== c.domain)) {
+      toast('原任务已完成，当前表单未改动，请刷新状态', 'warn');
+      return;
+    }
     if (r.certFile) c.certFile = r.certFile;
     if (r.keyFile) c.keyFile = r.keyFile;
     // 绝对不改 c.mode：选 dns 就必须留 dns，否则 DNSEnv 丢掉，
     // 证书到期后 V2bX 没法自动续期。
     renderForm();
     const ci = r.certInfo || {};
-    const title = r.existed ? '证书已就绪（本地已有，没有重复申请）'
-                            : (isSelf ? '自签证书已生成' : '证书申请成功');
+    const title = r.existed ? '本地证书可用 · 服务加载未验证' : '证书已安装 · 待部署';
     showResult(title, [
       {name: '域名', ok: true, detail: ci.cn || c.domain},
       {name: '来源', ok: true, detail: isSelf ? '面板自签'
-        : (r.existed ? '复用本地已有证书' : "Let's Encrypt（DNS-01）")},
+        : (r.existed ? '本地已有证书' : (c.mode === 'http' ? 'HTTP-01' : 'DNS-01'))},
     ], certCard(ci) +
-      (isSelf ? '<div class="warnbox">⚠ <b>自签证书，客户端必须开 <code>insecure</code></b><br>' +
-        '不开一定握手失败、连不上。想免配置直接连，就把证书方式改成「DNS 验证」签一张真证书。</div>'
-        : '<div class="tip">证书文件已经落到本机了。<b>还差两步才生效</b>：' +
-          '关掉这个窗口 → 点表单里的「保存」→ 再点右上角「部署到服务器」。' +
-          '部署时 V2bX 会重启并加载这张证书。</div>') +
+      (isSelf ? '<div class="warnbox">自签证书不受公共 CA 信任，请单独配置信任。</div>' : '') +
+      '<div class="tip">已校验证书和私钥。请保存配置并部署，再核对实际提供的证书。文件通过校验不代表服务已加载。</div>' +
       '<details class="rawlog"><summary>展开签发过程日志</summary>' +
       '<pre class="log">' + esc(rawLog) + '</pre></details>', []);
     toast(title, 'ok');
-  } else if (r.delegated) {
-    showResult('acme.sh 没装上，改由 V2bX 内置签发', [
-      {name: 'acme.sh', ok: false, detail: '自动安装失败'},
-      {name: 'V2bX 内置 lego', ok: true, detail: '部署时自动申请'},
-    ], '<div class="warnbox">⚠ 面板自动装 acme.sh 没成功（多半是这台机器到 GitHub 的线路问题），' +
-      '但<b>不影响签证书</b>。直接点「保存」再点「部署到服务器」，V2bX 启动时会用内置 lego ' +
-      '按上面的 DNS 凭据自动签。签完去日志页看到 <code>obtain certificate</code> 就是成功了。' +
-      '<br>区别只是：看不到签发过程，失败时也看不出卡在哪一步。</div>' +
-      '<details class="rawlog"><summary>展开详细说明</summary>' +
-      '<pre class="log">' + esc(r.log || '') + '</pre></details>', []);
-    toast('acme.sh 没装上，点「部署」由 V2bX 自己签', 'warn');
   } else {
     showResult(isSelf ? '生成自签证书失败' : '证书申请失败',
       [{name: isSelf ? 'openssl' : 'acme.sh', ok: false, detail: '失败'}],
