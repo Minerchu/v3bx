@@ -683,7 +683,7 @@ def _sing_origin_skeleton(ds):
     }
 
 
-def ensure_sing_origin(v6, nodes=None):
+def render_sing_origin(v6, nodes=None):
     """V2bX 的 sing 内核会读 OriginalPath，文件不存在就直接启动失败
     （core/sing/sing.go:55 `read original config error`）。
     安装脚本以前 cp 的是 example/sing_origin.json，而仓库里根本没这个文件，
@@ -784,10 +784,8 @@ def ensure_sing_origin(v6, nodes=None):
         except Exception:
             old_text = None
     if created or text != old_text:
-        SING_ORIGIN.parent.mkdir(parents=True, exist_ok=True)
-        SING_ORIGIN.write_text(text)
-        return True
-    return False
+        return text.encode('utf-8')
+    return None
 
 # ============================================================
 # DNS 凭据池
@@ -844,29 +842,214 @@ def masked_creds():
 # 备份
 # ============================================================
 
-def backup_file(path: Path, tag=''):
+def config_targets():
+    return {'v2bx': (V2BX_CONFIG, V2BX_SERVICE),
+            'singorigin': (SING_ORIGIN, V2BX_SERVICE),
+            'singbox': (SINGBOX_CONFIG, SINGBOX_SERVICE)}
+
+
+def backup_kind(name):
+    # Legacy .prerollback. is ambiguous: both services use config.json.
+    for key, (path, _) in config_targets().items():
+        if re.fullmatch(re.escape(path.name + '.' + key + '.') +
+                        r'[0-9]{8}-[0-9]{6}(?:-[0-9a-f]{16})?\.bak', name):
+            return key
+    return None
+
+
+def stage_bytes(path, data):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=path.parent, suffix='.json', delete=False) as f:
+        tmp = Path(f.name)
+        try:
+            f.write(data)
+            if path.exists():
+                st = path.stat()
+                os.fchown(f.fileno(), st.st_uid, st.st_gid)
+                os.fchmod(f.fileno(), st.st_mode & 0o777)
+            f.flush()
+            os.fsync(f.fileno())
+        except Exception:
+            tmp.unlink(missing_ok=True)
+            raise
+    return tmp
+
+
+def backup_file(path, tag):
     ensure_dirs()
     ts = datetime.now().strftime('%Y%m%d-%H%M%S')
-    name = f'{path.name}.{tag + "." if tag else ""}{ts}.bak'
-    dst = BACKUP_DIR / name
-    shutil.copy2(path, dst)
-    # 清理过期
+    dst = BACKUP_DIR / f'{path.name}.{tag}.{ts}-{secrets.token_hex(8)}.bak'
+    data = path.read_bytes()
+    # Never inherit the original mtime: retention starts at snapshot creation.
+    tmp = stage_bytes(dst, data)
+    try:
+        if tmp.read_bytes() != data:
+            raise OSError('备份校验失败')
+        os.replace(tmp, dst)
+    finally:
+        tmp.unlink(missing_ok=True)
+    return dst
+
+
+def prune_backups(protected):
     cutoff = time.time() - KEEP_DAYS * 86400
     for f in BACKUP_DIR.glob('*.bak'):
         try:
-            if f.stat().st_mtime < cutoff:
+            if f not in protected and f.stat().st_mtime < cutoff:
                 f.unlink()
-        except Exception:
+        except OSError:
             pass
-    return dst
+
 
 def list_backups(limit=40):
     ensure_dirs()
     items = []
-    for f in sorted(BACKUP_DIR.glob('*.bak'), key=lambda x: x.stat().st_mtime, reverse=True)[:limit]:
-        items.append({'name': f.name, 'size': f.stat().st_size,
-                      'time': datetime.fromtimestamp(f.stat().st_mtime).strftime('%Y-%m-%d %H:%M:%S')})
-    return items
+    for f in BACKUP_DIR.glob('*.bak'):
+        try:
+            st = f.stat()
+        except FileNotFoundError:
+            continue
+        kind = backup_kind(f.name)
+        items.append((st.st_mtime_ns, {'name': f.name, 'size': st.st_size,
+                      'kind': kind, 'restorable': bool(kind),
+                      'time': datetime.fromtimestamp(st.st_mtime).strftime('%Y-%m-%d %H:%M:%S')}))
+    return [item for _, item in sorted(items, key=lambda x: x[0], reverse=True)[:limit]]
+
+
+def restart_checked(service):
+    code, _ = svc_restart(service)
+    return code == 0 and wait_stable(service)
+
+
+def transaction_error(stage, steps, msg, **extra):
+    return {'ok': False, 'stage': stage, 'steps': steps,
+            'errors': [{'level': 'error', 'field': '', 'msg': msg}], **extra}
+
+
+class ConfigTransaction:
+    """Caller holds Store.lock. Compensates synchronous failures, not host crashes."""
+    def __init__(self, steps):
+        self.steps = steps
+        self.targets = config_targets()
+        self.backups = {}
+        self.digests = {}
+        self.replaced = []
+        self.attempted = {}
+        self.logs = {}
+
+    def recover(self):
+        errors = []
+        blocked = set()
+        for key in reversed(self.replaced):
+            path, service = self.targets[key]
+            backup = self.backups[key]
+            try:
+                if backup is None:
+                    path.unlink(missing_ok=True)
+                    if path.exists():
+                        raise OSError('未能恢复至文件不存在的状态')
+                else:
+                    data = backup.read_bytes()
+                    if hashlib.sha256(data).digest() != self.digests[key]:
+                        raise OSError('备份在部署期间发生变化')
+                    tmp = stage_bytes(path, data)
+                    try:
+                        os.replace(tmp, path)
+                    finally:
+                        tmp.unlink(missing_ok=True)
+                    if path.read_bytes() != data:
+                        raise OSError('恢复校验失败')
+            except Exception as exc:
+                blocked.add(service)
+                errors.append(f'{key} 恢复失败: {exc}')
+        for service, previous in self.attempted.items():
+            if service in blocked:
+                errors.append(f'{service} 配置不完整，未再次重启')
+                continue
+            try:
+                if previous in ('inactive', 'failed'):
+                    code, _ = run(['systemctl', 'stop', service], timeout=40)
+                    ok = code == 0 and svc_active(service) == 'inactive'
+                else:
+                    ok = restart_checked(service)
+                if not ok or previous not in ('active', 'inactive', 'failed'):
+                    errors.append(f'{service} 恢复后状态未确认')
+            except Exception as exc:
+                errors.append(f'{service} 恢复失败: {exc}')
+        self.steps.append({'name': '自动回滚', 'ok': not errors,
+                           'detail': '；'.join(errors) or '原配置已恢复，已核对涉及的服务状态'})
+        return errors
+
+    def commit(self, payloads, source=None):
+        staged = {}
+        services = list(dict.fromkeys(self.targets[k][1] for k in payloads))
+        stage = 'prepare'
+        try:
+            if len({self.targets[k][0].resolve() for k in payloads}) != len(payloads):
+                raise ValueError('配置路径重复')
+            for key, data in payloads.items():
+                path, _ = self.targets[key]
+                if path.is_symlink():
+                    raise ValueError(f'{key} 配置为符号链接，无法保证回滚，需改用真实文件路径')
+                if not isinstance(json.loads(data), dict):
+                    raise ValueError(f'{key} 配置必须是 JSON 对象')
+                staged[key] = stage_bytes(path, data)
+            if 'singbox' in staged and Path(SINGBOX_BIN).exists():
+                stage = 'singbox-check'
+                code, out = run([SINGBOX_BIN, 'check', '-c', str(staged['singbox'])], timeout=30)
+                self.steps.append({'name': 'sing-box check', 'ok': code == 0,
+                                   'detail': '失败' if code else '通过'})
+                if code:
+                    return transaction_error(stage, self.steps, 'sing-box 校验失败：' + out[-600:])
+            stage = 'backup'
+            for key in payloads:
+                path, _ = self.targets[key]
+                self.backups[key] = backup_file(path, key) if path.exists() else None
+                if self.backups[key]:
+                    self.digests[key] = hashlib.sha256(path.read_bytes()).digest()
+                    if hashlib.sha256(self.backups[key].read_bytes()).digest() != self.digests[key]:
+                        raise OSError(f'{key} 备份与原文件不一致')
+            self.steps.append({'name': '备份原配置', 'ok': True, 'detail':
+                               '、'.join(b.name for b in self.backups.values() if b) or '无原文件'})
+            prune_backups(set(self.backups.values()) | {source})
+            previous = {svc: svc_active(svc) for svc in services}
+            stage = 'write'
+            for key, tmp in staged.items():
+                os.replace(tmp, self.targets[key][0])
+                self.replaced.append(key)
+            self.steps.append({'name': '写入配置', 'ok': True, 'detail': '各文件已原子替换'})
+            stage = 'runtime'
+            for svc in services:
+                self.attempted[svc] = previous[svc]
+                code, _ = svc_restart(svc)
+                if code:
+                    raise RuntimeError(f'{svc} 重启命令失败 ({code})')
+            with concurrent.futures.ThreadPoolExecutor(max_workers=len(services)) as pool:
+                results = list(pool.map(wait_stable, services))
+            for svc, ok in zip(services, results):
+                self.steps.append({'name': f'{svc} 启动', 'ok': ok,
+                                   'detail': '稳定运行' if ok else '状态异常'})
+            if not all(results):
+                raise RuntimeError('、'.join(s for s, ok in zip(services, results) if not ok) + ' 启动异常')
+        except Exception as exc:
+            self.steps.append({'name': stage, 'ok': False, 'detail': str(exc)})
+            if not self.replaced:
+                return transaction_error(stage, self.steps, str(exc))
+            errors = self.recover()
+            for svc in self.attempted:
+                self.logs[svc] = get_logs(svc, 120)
+            return transaction_error(stage, self.steps, str(exc) +
+                ('，恢复不完整，请检查配置和服务状态' if errors else '，已自动回滚'),
+                rolled_back=not errors, rollback_errors=errors,
+                logs='\n'.join(self.logs.values()),
+                errors_lines={s: extract_errors(log) for s, log in self.logs.items()})
+        finally:
+            for tmp in staged.values():
+                try:
+                    tmp.unlink(missing_ok=True)
+                except OSError:
+                    pass
+        return {'ok': True, 'steps': self.steps}
 
 # ============================================================
 # 节点模型
@@ -1048,7 +1231,7 @@ def render_v2bx_node(n, g, ipv6=True):
     # 出站域名策略：
     #   xray —— freedom 的 DomainStrategy 只在 EnableDNS=true 时才生效
     #           （core/xray/outbound.go:26），UseIPv4 = 只解析 A 记录
-    #   sing —— 真正的开关在 sing_origin.json 的 outbound/dns，见 ensure_sing_origin()；
+    #   sing —— 真正的开关在 sing_origin.json 的 outbound/dns，见 render_sing_origin()；
     #           这里写一份同值，方便别人看配置就知道意图
     if n['core'] == 'xray':
         o['XrayOptions'] = {'EnableDNS': True,
@@ -1533,6 +1716,8 @@ class Store:
         事务性应用。返回 {ok, errors, rolled_back, logs, steps}
         """
         with self.lock:
+            if target not in ('all', 'v2bx', 'singbox'):
+                return transaction_error('precheck', [], '未知部署目标')
             steps = []
             old_v2bx = self.read_json(V2BX_CONFIG, {})
             old_sb = self.read_json(SINGBOX_CONFIG, {})
@@ -1584,15 +1769,6 @@ class Store:
                 return {'ok': False, 'stage': 'render', 'errors': [
                     {'level': 'error', 'field': '', 'msg': f'生成配置失败: {e}'}], 'steps': steps}
 
-            # ---- 3. 备份 ----
-            baks = {}
-            if target in ('all', 'v2bx') and V2BX_CONFIG.exists():
-                baks['v2bx'] = backup_file(V2BX_CONFIG, 'v2bx')
-            if target in ('all', 'singbox') and SINGBOX_CONFIG.exists():
-                baks['singbox'] = backup_file(SINGBOX_CONFIG, 'singbox')
-            steps.append({'name': '备份原配置', 'ok': True,
-                          'detail': '、'.join(b.name for b in baks.values()) or '无原文件'})
-
             # ---- 3.5 准备自签证书 ----
             # 证书缺失时直接部署，V2bX 起来会因为 TLS 没证书而挂掉，然后回滚，
             # 表现就是「保存不了」。这里在写配置之前先补齐，一次成功。
@@ -1634,97 +1810,24 @@ class Store:
                                         '否则一定握手失败、连不上。'
                                         '想一劳永逸就改用「DNS-01」签一张真实证书。'})
 
-            # ---- 3.6 sing 内核模板 ----
-            # V2bX 的 sing 内核读 OriginalPath，文件不存在直接启动失败
-            # （core/sing/sing.go:55 read original config error）。安装脚本一直
-            # 想 cp example/sing_origin.json，但仓库里根本没这个文件，新机必踩空。
-            # 这里兜底创建，同时把出站/解析的域名策略按 IPv6 能力钉死。
-            if target in ('all', 'v2bx') and g.get('core', 'sing') == 'sing':
-                if SING_ORIGIN.exists():
-                    backup_file(SING_ORIGIN, 'singorigin')
-                changed = ensure_sing_origin(v6, nodes)
-                steps.append({'name': 'sing 内核模板', 'ok': True,
-                              'detail': ('出站域名策略 → ' + ('prefer_ipv4（双栈）' if v6 else 'ipv4_only（本机无 IPv6）'))
-                                        if changed else '无需改动'})
-
-            # ---- 4. 写临时文件并做语法/语义校验 ----
-            tmp_v2bx = V2BX_CONFIG.with_suffix('.json.tmp')
-            tmp_sb = SINGBOX_CONFIG.with_suffix('.json.tmp')
-            if target in ('all', 'v2bx'):
-                tmp_v2bx.write_text(json.dumps(new_v2bx, ensure_ascii=False, indent=2))
-                try:
-                    json.loads(tmp_v2bx.read_text())
-                except Exception as e:
-                    tmp_v2bx.unlink(missing_ok=True)
-                    return {'ok': False, 'stage': 'json', 'errors': [
-                        {'level': 'error', 'field': '', 'msg': f'V2bX 配置 JSON 非法: {e}'}], 'steps': steps}
-
-            if target in ('all', 'singbox') and Path(SINGBOX_BIN).exists():
-                tmp_sb.write_text(json.dumps(new_sb, ensure_ascii=False, indent=2))
-                code, out = run([SINGBOX_BIN, 'check', '-c', str(tmp_sb)], timeout=30)
-                if code != 0:
-                    tmp_sb.unlink(missing_ok=True)
-                    if 'tmp_v2bx' in dir() and tmp_v2bx.exists():
-                        tmp_v2bx.unlink(missing_ok=True)
-                    err_lines = [l for l in out.splitlines() if 'FATAL' in l or 'ERROR' in l or 'error' in l][:6]
-                    return {'ok': False, 'stage': 'singbox-check', 'errors': [
-                        {'level': 'error', 'field': '', 'msg': f'sing-box 校验失败：<br>' +
-                         '<br>'.join(f'<code>{l}</code>' for l in err_lines) or out[:400]}],
-                        'steps': steps + [{'name': 'sing-box check', 'ok': False, 'detail': '失败'}]}
-                steps.append({'name': 'sing-box check', 'ok': True, 'detail': '通过'})
-
-            # ---- 5. 原子替换 ----
-            if target in ('all', 'v2bx'):
-                os.replace(tmp_v2bx, V2BX_CONFIG)
-            if target in ('all', 'singbox'):
-                SINGBOX_CONFIG.parent.mkdir(parents=True, exist_ok=True)
-                tmp_sb.write_text(json.dumps(new_sb, ensure_ascii=False, indent=2))
-                os.replace(tmp_sb, SINGBOX_CONFIG)
-            steps.append({'name': '写入配置', 'ok': True, 'detail': '已原子替换'})
-
-            # ---- 6. 重启 + 观察 ----
-            restarted = []
-            if target in ('all', 'v2bx'):
-                svc_restart(V2BX_SERVICE)
-                restarted.append(V2BX_SERVICE)
-            if target in ('all', 'singbox'):
-                svc_restart(SINGBOX_SERVICE)
-                restarted.append(SINGBOX_SERVICE)
-
-            failed = []
-            if restarted:
-                with concurrent.futures.ThreadPoolExecutor(max_workers=len(restarted)) as ex:
-                    futs = {s: ex.submit(wait_stable, s) for s in restarted}
-                    for s in restarted:
-                        try:
-                            ok_s = futs[s].result(timeout=30)
-                        except Exception:
-                            ok_s = False
-                        if ok_s:
-                            steps.append({'name': f'{s} 启动', 'ok': True, 'detail': '稳定运行'})
-                        else:
-                            steps.append({'name': f'{s} 启动', 'ok': False,
-                                          'detail': f'状态 {svc_active(s)}'})
-                            failed.append(s)
-
-            if failed:
-                # ---- 7. 自动回滚 ----
-                for key, path, svc in [('v2bx', V2BX_CONFIG, V2BX_SERVICE),
-                                       ('singbox', SINGBOX_CONFIG, SINGBOX_SERVICE)]:
-                    if key in baks:
-                        shutil.copy2(baks[key], path)
-                for s in restarted:
-                    svc_restart(s)
-                time.sleep(2)
-                logs = '\n\n'.join(f'===== {s} =====\n' + get_logs(s, 80) for s in failed)
-                steps.append({'name': '自动回滚', 'ok': True, 'detail': '已恢复到上一个可用配置'})
-                return {
-                    'ok': False, 'stage': 'runtime', 'rolled_back': True,
-                    'errors': [{'level': 'error', 'field': '', 'msg':
-                                f'{", ".join(failed)} 启动失败，已自动回滚。错误摘要见下方日志。'}],
-                    'errors_lines': {s: extract_errors(get_logs(s, 120)) for s in failed},
-                    'logs': logs, 'steps': steps,
-                }
+            # Render all managed files before changing any live path.
+            payloads = {}
+            try:
+                if target in ('all', 'v2bx'):
+                    if g.get('core', 'sing') == 'sing':
+                        origin = render_sing_origin(v6, nodes)
+                        if origin is not None:
+                            payloads['singorigin'] = origin
+                    payloads['v2bx'] = json.dumps(new_v2bx, ensure_ascii=False, indent=2).encode()
+                if target in ('all', 'singbox'):
+                    payloads['singbox'] = json.dumps(new_sb, ensure_ascii=False, indent=2).encode()
+            except Exception as exc:
+                return transaction_error('render', steps, str(exc))
+            tx = ConfigTransaction(steps)
+            result = tx.commit(payloads)
+            if not result['ok']:
+                return result
+            restarted = list(tx.attempted)
 
             # ---- 8. 成功 ----
             merge_creds(nodes)
@@ -1741,6 +1844,30 @@ class Store:
             return {'ok': True, 'steps': steps, 'logs': logs,
                     'errors': errs,
                     'ports': self.current_ports()}
+
+    def rollback(self, name):
+        with self.lock:
+            key = backup_kind(name) if isinstance(name, str) else None
+            if not key:
+                return {'error': '备份类型不明确，不可自动回滚'}
+            src = BACKUP_DIR / name
+            if not src.is_file():
+                return {'error': '备份不存在'}
+            svc = config_targets()[key][1]
+            tx = ConfigTransaction([])
+            result = tx.commit({key: src.read_bytes()}, source=src)
+            cur = tx.backups.get(key)
+            result.update(service=svc, log=get_logs(svc, 60),
+                          current_backup=cur.name if cur else None)
+            return result
+
+    def restart(self, key):
+        with self.lock:
+            if key not in ('v2bx', 'singbox'):
+                return {'error': '未知服务'}
+            svc = config_targets()[key][1]
+            return {'ok': restart_checked(svc), 'status': svc_status(svc),
+                    'errors': extract_errors(get_logs(svc, 120))}
 
     def current_ports(self):
         lp = listen_ports()
@@ -2889,32 +3016,17 @@ class Handler(BaseHTTPRequestHandler):
 
         if p == '/api/rollback':
             b = self._body() or {}
-            name = b.get('name', '')
-            if not re.match(r'^[\w.\-]+\.bak$', name):
-                return self._err('备份名不合法')
-            src = BACKUP_DIR / name
-            if not src.exists():
-                return self._err('备份不存在', 404)
-            target = V2BX_CONFIG if '.v2bx.' in name or name.startswith('config.json') else SINGBOX_CONFIG
-            if 'singbox' in name:
-                target = SINGBOX_CONFIG
-            cur = backup_file(target, 'prerollback')
-            shutil.copy2(src, target)
-            svc = V2BX_SERVICE if target == V2BX_CONFIG else SINGBOX_SERVICE
-            svc_restart(svc)
-            ok = wait_stable(svc)
-            return self._json({'ok': ok, 'service': svc,
-                               'log': get_logs(svc, 60),
-                               'current_backup': cur.name})
+            result = store.rollback(b.get('name', ''))
+            if 'error' in result:
+                return self._err(result['error'], 404 if result['error'] == '备份不存在' else 400)
+            return self._json(result)
 
         if p == '/api/restart':
             b = self._body() or {}
-            svc = b.get('service', 'v2bx')
-            name = V2BX_SERVICE if svc == 'v2bx' else SINGBOX_SERVICE
-            svc_restart(name)
-            ok = wait_stable(name)
-            return self._json({'ok': ok, 'status': svc_status(name),
-                               'errors': extract_errors(get_logs(name, 120))})
+            result = store.restart(b.get('service', 'v2bx'))
+            if 'error' in result:
+                return self._err(result['error'])
+            return self._json(result)
 
         self._err('unknown endpoint', 404)
 
